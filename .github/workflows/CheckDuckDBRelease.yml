@@ -2,37 +2,22 @@ name: Check DuckDB Release
 
 on:
   schedule:
-    - cron: '0 9 * * *'  # Daily at 9am UTC
-  workflow_dispatch:      # Manual trigger
+    - cron: '0 9 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: check-duckdb-release
+  cancel-in-progress: false
 
 jobs:
   check-release:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
+      issues: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          submodules: true
-          fetch-depth: 0
-
-      - name: Get current DuckDB version
-        id: current
-        run: |
-          cd duckdb
-          CURRENT_TAG=$(git describe --tags --exact-match 2>/dev/null || echo "")
-          if [ -z "$CURRENT_TAG" ]; then
-            CURRENT_SHA=$(git rev-parse HEAD)
-            echo "Current submodule is at commit $CURRENT_SHA (no tag)"
-            echo "tag=" >> $GITHUB_OUTPUT
-            echo "sha=$CURRENT_SHA" >> $GITHUB_OUTPUT
-          else
-            echo "Current submodule is at tag $CURRENT_TAG"
-            echo "tag=$CURRENT_TAG" >> $GITHUB_OUTPUT
-            echo "sha=" >> $GITHUB_OUTPUT
-          fi
 
       - name: Get latest DuckDB release
         id: latest
@@ -40,137 +25,55 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           LATEST_TAG=$(gh api repos/duckdb/duckdb/releases/latest --jq '.tag_name')
-          echo "Latest DuckDB release: $LATEST_TAG"
-          echo "tag=$LATEST_TAG" >> $GITHUB_OUTPUT
+          echo "tag=$LATEST_TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Check if update needed
+      - name: Compare community target
         id: check
+        env:
+          LATEST: ${{ steps.latest.outputs.tag }}
         run: |
-          CURRENT="${{ steps.current.outputs.tag }}"
-          LATEST="${{ steps.latest.outputs.tag }}"
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
 
-          if [ -z "$CURRENT" ]; then
-            echo "Current version is not a tag, update needed"
-            echo "needed=true" >> $GITHUB_OUTPUT
-          elif [ "$CURRENT" = "$LATEST" ]; then
-            echo "Already on latest version $LATEST"
-            echo "needed=false" >> $GITHUB_OUTPUT
-          else
-            # Compare versions (strip 'v' prefix for comparison)
-            CURRENT_VER="${CURRENT#v}"
-            LATEST_VER="${LATEST#v}"
+          workflow = Path(".github/workflows/MainDistributionPipeline.yml").read_text()
+          job = re.search(r"^  community-stable-build:\n(.*?)(?=^  [\w-]+:|\Z)", workflow, re.M | re.S)
+          current = re.search(r"^      duckdb_version: (v\d+\.\d+\.\d+)$", job[1], re.M)[1]
+          latest = os.environ["LATEST"]
+          if not re.fullmatch(r"v\d+\.\d+\.\d+", latest):
+              raise ValueError(f"Expected a stable DuckDB release, got {latest!r}")
+          version = lambda tag: tuple(map(int, tag[1:].split(".")))
+          needed = version(latest) > version(current)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"current={current}\nneeded={str(needed).lower()}\n")
+          print(f"Community target: {current}; latest release: {latest}; update needed: {needed}")
+          PY
 
-            # Simple version comparison using sort -V
-            HIGHER=$(printf '%s\n%s' "$CURRENT_VER" "$LATEST_VER" | sort -V | tail -n1)
-            if [ "$HIGHER" = "$LATEST_VER" ] && [ "$CURRENT_VER" != "$LATEST_VER" ]; then
-              echo "Update available: $CURRENT -> $LATEST"
-              echo "needed=true" >> $GITHUB_OUTPUT
-            else
-              echo "Current version $CURRENT is >= $LATEST"
-              echo "needed=false" >> $GITHUB_OUTPUT
-            fi
-          fi
-
-      - name: Check for existing PR
+      # GITHUB_TOKEN cannot push workflow changes. Keep revision-specific targets
+      # paired and ask for a reviewed update instead of rewriting every lane.
+      - name: Report new release
         if: steps.check.outputs.needed == 'true'
-        id: existing_pr
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          LATEST: ${{ steps.latest.outputs.tag }}
+          CURRENT: ${{ steps.check.outputs.current }}
         run: |
-          LATEST="${{ steps.latest.outputs.tag }}"
-          BRANCH_NAME="chore/bump-duckdb-${LATEST}"
-
-          # Check if a PR already exists for this version
-          EXISTING=$(gh pr list --head "$BRANCH_NAME" --json number --jq '.[0].number // empty')
+          TITLE="Update DuckDB community target to ${LATEST}"
+          EXISTING=$(gh issue list --state all --search "${TITLE} in:title" \
+            --json title,url --jq ".[] | select(.title == \"${TITLE}\") | .url")
           if [ -n "$EXISTING" ]; then
-            echo "PR #$EXISTING already exists for $LATEST"
-            echo "exists=true" >> $GITHUB_OUTPUT
-          else
-            echo "No existing PR for $LATEST"
-            echo "exists=false" >> $GITHUB_OUTPUT
+            echo "Already reported: $EXISTING" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
           fi
 
-      - name: Get DuckDB branch name
-        if: steps.check.outputs.needed == 'true' && steps.existing_pr.outputs.exists == 'false'
-        id: branch
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          LATEST="${{ steps.latest.outputs.tag }}"
+          cat > "$RUNNER_TEMP/duckdb-release.md" <<EOF
+          DuckDB [${LATEST}](https://github.com/duckdb/duckdb/releases/tag/${LATEST}) is available. The community build currently targets ${CURRENT}.
 
-          # Extract major.minor from tag (e.g., v1.5.1 -> 1.5)
-          VERSION="${LATEST#v}"
-          MAJOR_MINOR=$(echo "$VERSION" | cut -d. -f1,2)
+          Prepare a reviewed update to the stable build, deployment, and format-check targets in \`.github/workflows/MainDistributionPipeline.yml\`, including the community target's exact \`duckdb_commit\`. Keep the pinned development commit and its staged runtime identity paired; review that lane separately.
 
-          # Find the branch matching vX.Y-* pattern
-          BRANCH_NAME=$(gh api "repos/duckdb/duckdb/branches" --paginate --jq ".[] | select(.name | test(\"^v${MAJOR_MINOR}-\")) | .name" | head -1)
-
-          if [ -z "$BRANCH_NAME" ]; then
-            echo "Could not find branch for v${MAJOR_MINOR}, falling back to tag"
-            BRANCH_NAME="$LATEST"
-          fi
-
-          echo "DuckDB branch name: $BRANCH_NAME"
-          echo "name=$BRANCH_NAME" >> $GITHUB_OUTPUT
-
-      - name: Update submodule and workflow
-        if: steps.check.outputs.needed == 'true' && steps.existing_pr.outputs.exists == 'false'
-        run: |
-          LATEST="${{ steps.latest.outputs.tag }}"
-          BRANCH_NAME="${{ steps.branch.outputs.name }}"
-
-          # Configure git
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-          # Update duckdb submodule
-          cd duckdb
-          git fetch --tags origin
-          git checkout "$LATEST"
-          cd ..
-          git add duckdb
-
-          # Update duckdb_version in workflow file
-          sed -i "s/duckdb_version: v[0-9]*\.[0-9]*-[a-z]*/duckdb_version: ${BRANCH_NAME}/g" .github/workflows/MainDistributionPipeline.yml
-          git add .github/workflows/MainDistributionPipeline.yml
-
-          # Show changes
-          echo "=== Changes ==="
-          git diff --cached
-
-      - name: Create Pull Request
-        if: steps.check.outputs.needed == 'true' && steps.existing_pr.outputs.exists == 'false'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          LATEST="${{ steps.latest.outputs.tag }}"
-          BRANCH_NAME="chore/bump-duckdb-${LATEST}"
-
-          # Delete remote branch if it exists (from a previous failed run)
-          git push origin --delete "$BRANCH_NAME" 2>/dev/null || true
-
-          # Create and push branch
-          git checkout -b "$BRANCH_NAME"
-          git commit -m "chore: bump duckdb to ${LATEST}"
-          git push -u origin "$BRANCH_NAME"
-
-          # Create PR
-          gh pr create \
-            --title "chore: bump duckdb to ${LATEST}" \
-            --body "$(cat <<EOF
-          ## Summary
-
-          Automated PR to update DuckDB submodule to ${LATEST}.
-
-          - Updates \`duckdb\` submodule to \`${LATEST}\`
-          - Updates \`duckdb_version\` in CI workflow to \`${{ steps.branch.outputs.name }}\`
-
-          ## Testing
-
-          - [ ] CI passes
-          - [ ] Extension builds correctly with new DuckDB version
-
-          ---
-          *This PR was automatically created by the Check DuckDB Release workflow.*
+          Validate the updated release builds and SQL tests before merging. The release checker reports updates because its \`GITHUB_TOKEN\` cannot push workflow changes.
           EOF
-          )"
+          gh issue create --title "$TITLE" --body-file "$RUNNER_TEMP/duckdb-release.md" \
+            >> "$GITHUB_STEP_SUMMARY"
