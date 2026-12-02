@@ -2,6 +2,8 @@
 name: Main Extension Distribution Pipeline
 on:
   push:
+    branches: [main]
+    tags: ['v*']
     paths:
       - 'src/**'
       - 'test/**'
@@ -82,6 +84,7 @@ jobs:
       override_ci_tools_repository: intellekthq/duckdb-extension-ci-tools
       extension_name: pst
       exclude_archs: windows_amd64_mingw
+      opt_in_archs: osx_amd64
       reduced_ci_mode: disabled
       post_build_command: 'python3 scripts/ci_arm64_tests.py'
       test_config: '{"test_env_variables":{"LANG":"C","LC_ALL":"C"}}'
